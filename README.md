@@ -6,8 +6,8 @@ For every combination of per-GPU power limits, the script:
 
 1. sets the limits with `nvidia-smi -pl`,
 2. sends one prompt to a running **llama.cpp** server (`llama-server`),
-3. samples the real power draw of every GPU about once per second while the prompt runs,
-4. writes one CSV row: timestamp, power limits, average power draw, tokens per second (TPS).
+3. samples the real power draw, clocks and P-state of every GPU about once per second while the prompt runs,
+4. writes one CSV row: timestamp, power limits, average power draw, tokens per second (TPS), average clocks and P-state of every GPU.
 
 The power limits are swept **downward**: each GPU goes from its default limit to its minimum limit in steps of `--power_step_W` (the default limit is always tested, and the script never goes above it). GPU 0 changes fastest, so every combination is covered.
 
@@ -18,15 +18,16 @@ At the end of the run — and on any error, Ctrl+C, SIGTERM or SIGHUP — every 
 CSV, comma-separated, one row per measurement. Column order for N GPUs:
 
 ```
-Timestamp, GPU0 power limit W ... GPU(N-1) power limit W, GPU0 avg power W ... GPU(N-1) avg power W, TPS
+Timestamp, GPU0 power limit W ... GPU(N-1) power limit W, GPU0 avg power W ... GPU(N-1) avg power W, TPS, GPU0 avg clock.current.graphics MHz ... GPU(N-1) avg clock.current.graphics MHz, GPU0 avg clock.current.sm MHz ... GPU(N-1) avg clock.current.sm MHz, GPU0 avg clock.current.memory MHz ... GPU(N-1) avg clock.current.memory MHz, GPU0 avg clock.current.video MHz ... GPU(N-1) avg clock.current.video MHz, GPU0 P-state ... GPU(N-1) P-state
 ```
+
+Clocks are the average `clocks.current.{graphics,sm,memory,video}` in MHz over the prompt. The P-state column is the most common P-state seen during the prompt (`P8` is written as `8`); P-states are not averaged.
 
 Example with 2 GPUs:
 
 ```csv
-Timestamp,GPU0 power limit W,GPU1 power limit W,GPU0 avg power W,GPU1 avg power W,TPS
-2026-11-17T14:48:23-08:00,300,250,287,241,33.3
-2026-11-17T14:48:41-08:00,200,250,195,238,31.1
+Timestamp,GPU0 power limit W,GPU1 power limit W,GPU0 avg power W,GPU1 avg power W,TPS,GPU0 avg clock.current.graphics MHz,GPU1 avg clock.current.graphics MHz,GPU0 avg clock.current.sm MHz,GPU1 avg clock.current.sm MHz,GPU0 avg clock.current.memory MHz,GPU1 avg clock.current.memory MHz,GPU0 avg clock.current.video MHz,GPU1 avg clock.current.video MHz,GPU0 P-state,GPU1 P-state
+2026-11-17T14:48:23-08:00,300,250,287,241,33.3,1995,1995,1995,1995,6501,6501,1950,1950,2,2
 ```
 
 - `Timestamp` is ISO 8601 in local time with UTC offset, taken when the prompt finished.

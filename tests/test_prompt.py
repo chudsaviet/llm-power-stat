@@ -18,9 +18,14 @@ class TestRunPrompt:
         with helpers.make_power_stat(
             module, server=server, prompt="Count to ten.", tokens_limit=42
         ) as ps:
-            tps, averages = ps.run_prompt()
+            tps, summaries = ps.run_prompt()
         assert tps == 33.3
-        assert averages == [100, 200]
+        assert [s.power_W for s in summaries] == [100, 200]
+        assert [s.clock_graphics_MHz for s in summaries] == [1500, 1200]
+        assert [s.clock_sm_MHz for s in summaries] == [1500, 1200]
+        assert [s.clock_memory_MHz for s in summaries] == [7000, 6000]
+        assert [s.clock_video_MHz for s in summaries] == [1300, 1100]
+        assert [s.pstate for s in summaries] == [2, 8]
 
     def test_sends_prompt_and_tokens_limit(self, module, server, make_smi):
         make_smi()
@@ -63,13 +68,13 @@ class TestRunPrompt:
         smi = make_smi(gpus)
         server.delay = 0.25
         with helpers.make_power_stat(module, server=server) as ps:
-            tps, averages = ps.run_prompt()
+            tps, summaries = ps.run_prompt()
         assert tps == 33.3
         # Averages are per GPU, in list order.
         for i, gpu in enumerate(gpus):
             samples = smi.draws(gpu["uuid"])
             assert len(samples) >= 2
-            assert averages[i] == int(sum(samples) / len(samples))
+            assert summaries[i].power_W == int(sum(samples) / len(samples))
 
     def test_non_200_raises(self, module, server, make_smi):
         make_smi()

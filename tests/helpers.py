@@ -52,6 +52,11 @@ def default_gpus() -> list[dict]:
             "min": 200,
             "limit": 280,
             "draw": 100.0,
+            "clock_graphics": 1500,
+            "clock_sm": 1500,
+            "clock_memory": 7000,
+            "clock_video": 1300,
+            "pstate": 2,
         },
         {
             "index": 1,
@@ -61,6 +66,11 @@ def default_gpus() -> list[dict]:
             "min": 150,
             "limit": 200,
             "draw": 200.0,
+            "clock_graphics": 1200,
+            "clock_sm": 1200,
+            "clock_memory": 6000,
+            "clock_video": 1100,
+            "pstate": 8,
         },
     ]
 

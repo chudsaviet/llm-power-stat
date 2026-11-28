@@ -9,6 +9,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from collections import Counter
 from collections.abc import Iterator
 from datetime import datetime
 from typing import NamedTuple, Self
@@ -17,6 +18,16 @@ import httpx
 
 SMI_EXECUTABLE: str = "/usr/bin/nvidia-smi"
 POWER_SAMPLING_INTERVAL_SEC: float = 1.0
+# Read on every sample, in this order. Values come back with units, e.g. "150.23 W",
+# "225 MHz" and "P8"; parse_number() and parse_pstate() strip them.
+SAMPLE_COLUMNS: list[str] = [
+    "power.draw",
+    "clocks.current.graphics",
+    "clocks.current.sm",
+    "clocks.current.memory",
+    "clocks.current.video",
+    "pstate",
+]
 
 
 # Diagnostics go to STDERR so STDOUT carries only CSV data.
@@ -52,6 +63,42 @@ class GPU(NamedTuple):
     # The script never goes to power_max_limit in order to keep safe operation.
     power_default_limit: int
     power_min_limit: int
+
+
+class GPUSample(NamedTuple):
+    """One nvidia-smi reading of a GPU, taken while a prompt runs."""
+
+    power_W: float
+    clock_graphics_MHz: float
+    clock_sm_MHz: float
+    clock_memory_MHz: float
+    clock_video_MHz: float
+    pstate: int
+
+
+class GPUSummary(NamedTuple):
+    """One GPU's values in a CSV row: averages over the prompt, and the most common P-state."""
+
+    power_W: int
+    clock_graphics_MHz: int
+    clock_sm_MHz: int
+    clock_memory_MHz: int
+    clock_video_MHz: int
+    pstate: int
+
+
+# "150.23 W" -> 150.23. The unit must be there, so a changed nvidia-smi format fails loudly.
+def parse_number(text: str, unit: str) -> float:
+    return float(text.removesuffix(unit).strip())
+
+
+# "P8" -> 8
+def parse_pstate(text: str) -> int:
+    return int(text.removeprefix("P"))
+
+
+def mean_int(readings: list[GPUSample], field: str) -> int:
+    return int(sum(getattr(r, field) for r in readings) / len(readings))
 
 
 # Matches lines like: "GPU 0: NVIDIA GeForce RTX 4090 (UUID: GPU-1234abcd-...)"
@@ -190,20 +237,30 @@ class LLMPowerStat:
             log(f"  Power default limit: {gpu.power_default_limit}W")
             log(f"  Power min limit: {gpu.power_min_limit}W")
 
-    def get_current_power(self) -> list[float]:
-        result: list[float] = []
+    # One nvidia-smi call per GPU reads every SAMPLE_COLUMNS value. Returned in list order.
+    def get_current_state(self) -> list[GPUSample]:
+        result: list[GPUSample] = []
         for gpu in self.gpus:
-            smi_output = self.run_smi(["-i", gpu.uuid, "--query-gpu", "power.draw"])
-            result.append(float(smi_output.split("\n")[1].rstrip("W").strip()))
+            values: list[str] = self.query_gpu(gpu.uuid, SAMPLE_COLUMNS)
+            result.append(
+                GPUSample(
+                    power_W=parse_number(values[0], "W"),
+                    clock_graphics_MHz=parse_number(values[1], "MHz"),
+                    clock_sm_MHz=parse_number(values[2], "MHz"),
+                    clock_memory_MHz=parse_number(values[3], "MHz"),
+                    clock_video_MHz=parse_number(values[4], "MHz"),
+                    pstate=parse_pstate(values[5]),
+                )
+            )
         return result
 
     # Sync entry point: runs the async version on the object's event loop.
-    def run_prompt(self, seed: int | None = None) -> tuple[float, list[int]]:
+    def run_prompt(self, seed: int | None = None) -> tuple[float, list[GPUSummary]]:
         return self.runner.run(self._run_prompt_async(seed))
 
-    async def _run_prompt_async(self, seed: int | None) -> tuple[float, list[int]]:
-        power_checks: int = 0
-        power_accumulators: list[float] = [0.0 for x in self.gpus]
+    async def _run_prompt_async(self, seed: int | None) -> tuple[float, list[GPUSummary]]:
+        # One entry per sampling tick; each entry holds one GPUSample per GPU.
+        samples: list[list[GPUSample]] = []
         payload: dict = {
             "messages": [{"role": "user", "content": self.prompt}],
             "max_tokens": self.tokens_limit,
@@ -231,13 +288,8 @@ class LLMPowerStat:
                         response = async_task.result()
                         break
 
-                    power_checks += 1
                     # nvidia-smi blocks, so run it in a thread to keep the POST progressing.
-                    current_power: list[float] = await asyncio.to_thread(
-                        self.get_current_power
-                    )
-                    for i in range(len(self.gpus)):
-                        power_accumulators[i] += current_power[i]
+                    samples.append(await asyncio.to_thread(self.get_current_state))
             finally:
                 # If sampling failed, don't leave the request running on the loop.
                 async_task.cancel()
@@ -257,13 +309,30 @@ class LLMPowerStat:
         # The request finished before the first sampling interval elapsed.
         # Sample once right away: nvidia-smi's power.draw is averaged over a short
         # recent window, so it still mostly reflects the just-finished generation.
-        if power_checks == 0:
-            power_checks = 1
-            power_accumulators = await asyncio.to_thread(self.get_current_power)
+        if not samples:
+            samples.append(await asyncio.to_thread(self.get_current_state))
 
-        return self.parse_tps(response.json()), [
-            int(x / power_checks) for x in power_accumulators
-        ]
+        return self.parse_tps(response.json()), self.summarize(samples)
+
+    # Averages the numeric values over all sampling ticks. P-state is not averaged
+    # (an average of P-state numbers means nothing): the most common one wins, ties go to the lower.
+    @staticmethod
+    def summarize(samples: list[list[GPUSample]]) -> list[GPUSummary]:
+        summaries: list[GPUSummary] = []
+        for gpu_index in range(len(samples[0])):
+            readings: list[GPUSample] = [tick[gpu_index] for tick in samples]
+            pstate_counts: Counter[int] = Counter(r.pstate for r in readings)
+            summaries.append(
+                GPUSummary(
+                    power_W=mean_int(readings, "power_W"),
+                    clock_graphics_MHz=mean_int(readings, "clock_graphics_MHz"),
+                    clock_sm_MHz=mean_int(readings, "clock_sm_MHz"),
+                    clock_memory_MHz=mean_int(readings, "clock_memory_MHz"),
+                    clock_video_MHz=mean_int(readings, "clock_video_MHz"),
+                    pstate=min(pstate_counts, key=lambda p: (-pstate_counts[p], p)),
+                )
+            )
+        return summaries
 
     # llama.cpp's server measures generation speed itself (excluding prompt processing)
     # and reports it in "timings", an extension other OpenAI-compatible servers don't send.
@@ -347,17 +416,32 @@ class LLMPowerStat:
                     flush=True,
                 )
                 self.set_power(power_value)
-                tps, power_averages = (
+                tps, summaries = (
                     self.run_prompt(self.seed)
                     if not self.dry_run
-                    else (0.0, [0 for x in self.gpus])
+                    else (0.0, [GPUSummary(0, 0, 0, 0, 0, 0) for _ in self.gpus])
                 )
 
-                log(f" TPS={tps:.2f} Power averages={power_averages}", flush=True)
+                log(
+                    f" TPS={tps:.2f} Power averages={[s.power_W for s in summaries]}"
+                    f" P-states={[s.pstate for s in summaries]}",
+                    flush=True,
+                )
                 # When the measurement finished, in local time with its UTC offset,
                 # e.g. 2026-11-17T14:03:27+01:00.
                 timestamp: str = datetime.now().astimezone().isoformat(timespec="seconds")
-                yield [timestamp] + power_value + [str(x) for x in power_averages] + [tps]
+                # Column order must match csv_header().
+                yield (
+                    [timestamp]
+                    + power_value
+                    + [s.power_W for s in summaries]
+                    + [tps]
+                    + [s.clock_graphics_MHz for s in summaries]
+                    + [s.clock_sm_MHz for s in summaries]
+                    + [s.clock_memory_MHz for s in summaries]
+                    + [s.clock_video_MHz for s in summaries]
+                    + [s.pstate for s in summaries]
+                )
 
 
 def main() -> None:
@@ -476,13 +560,20 @@ def main() -> None:
         run(power_stat, args.output_file)
 
 
-# Matches the row layout from run_analysis(): timestamp, all power limits, all average draws, TPS.
+# Matches the row layout from run_analysis(): timestamp, all power limits, all average draws,
+# TPS, then the average clocks of every GPU per clock, then the P-state of every GPU.
 def csv_header(gpu_count: int) -> list[str]:
+    gpus = range(gpu_count)
     return (
         ["Timestamp"]
-        + [f"GPU{i} power limit W" for i in range(gpu_count)]
-        + [f"GPU{i} avg power W" for i in range(gpu_count)]
+        + [f"GPU{i} power limit W" for i in gpus]
+        + [f"GPU{i} avg power W" for i in gpus]
         + ["TPS"]
+        + [f"GPU{i} avg clock.current.graphics MHz" for i in gpus]
+        + [f"GPU{i} avg clock.current.sm MHz" for i in gpus]
+        + [f"GPU{i} avg clock.current.memory MHz" for i in gpus]
+        + [f"GPU{i} avg clock.current.video MHz" for i in gpus]
+        + [f"GPU{i} P-state" for i in gpus]
     )
 
 

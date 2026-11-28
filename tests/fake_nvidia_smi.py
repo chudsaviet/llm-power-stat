@@ -22,6 +22,14 @@ COLUMN_KEYS: dict[str, str] = {
     "power.limit": "limit",
 }
 
+# Clock columns, mapped to state keys. Each is printed as "<n> MHz".
+CLOCK_KEYS: dict[str, str] = {
+    "clocks.current.graphics": "clock_graphics",
+    "clocks.current.sm": "clock_sm",
+    "clocks.current.memory": "clock_memory",
+    "clocks.current.video": "clock_video",
+}
+
 
 def fail(message: str) -> None:
     print(f"fake nvidia-smi: {message}", file=sys.stderr)
@@ -64,6 +72,11 @@ def main() -> None:
         for column in columns:
             if column in COLUMN_KEYS:
                 values.append(format_watts(float(gpu[COLUMN_KEYS[column]])))
+            elif column in CLOCK_KEYS:
+                values.append(f"{gpu.get(CLOCK_KEYS[column], 0):g} MHz")
+            elif column == "pstate":
+                # Printed as "P<n>", like nvidia-smi.
+                values.append(f"P{gpu.get('pstate', 0)}")
             elif column == "power.draw":
                 # Optional counting mode: each served draw is base + step * calls,
                 # so tests can distinguish "average of samples" from "last sample".

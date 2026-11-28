@@ -10,8 +10,8 @@ For every combination of GPU power limits, it:
 
 1. Sets the power limits with `nvidia-smi -pl`.
 2. Sends one prompt to a **llama.cpp server**.
-3. While the prompt runs, reads the real power draw of every GPU about once per second.
-4. Writes one CSV row: timestamp, power limits, average power draw, tokens per second (TPS).
+3. While the prompt runs, reads the real power draw, clocks (`clocks.current.*`) and P-state of every GPU about once per second.
+4. Writes one CSV row: timestamp, power limits, average power draw, TPS, average clocks, and the most common P-state of every GPU.
 
 At the end, or on any error, it puts every GPU's power limit back to what it was before the script started.
 
@@ -71,14 +71,14 @@ CSV, comma-separated, no spaces, `\n` line endings, written with Python's `csv` 
 Column order for N GPUs:
 
 ```
-Timestamp, GPU0 power limit W ... GPU(N-1) power limit W, GPU0 avg power W ... GPU(N-1) avg power W, TPS
+Timestamp, GPU0 power limit W ... GPU(N-1) power limit W, GPU0 avg power W ... GPU(N-1) avg power W, TPS, GPU0 avg clock.current.graphics MHz ... GPU(N-1) avg clock.current.graphics MHz, GPU0 avg clock.current.sm MHz ... GPU(N-1) avg clock.current.sm MHz, GPU0 avg clock.current.memory MHz ... GPU(N-1) avg clock.current.memory MHz, GPU0 avg clock.current.video MHz ... GPU(N-1) avg clock.current.video MHz, GPU0 P-state ... GPU(N-1) P-state
 ```
 
 Example with 2 GPUs:
 
 ```
-Timestamp,GPU0 power limit W,GPU1 power limit W,GPU0 avg power W,GPU1 avg power W,TPS
-2026-11-17T14:48:23-08:00,300,300,150,150,33.3
+Timestamp,GPU0 power limit W,GPU1 power limit W,GPU0 avg power W,GPU1 avg power W,TPS,GPU0 avg clock.current.graphics MHz,GPU1 avg clock.current.graphics MHz,GPU0 avg clock.current.sm MHz,GPU1 avg clock.current.sm MHz,GPU0 avg clock.current.memory MHz,GPU1 avg clock.current.memory MHz,GPU0 avg clock.current.video MHz,GPU1 avg clock.current.video MHz,GPU0 P-state,GPU1 P-state
+2026-11-17T14:48:23-08:00,300,300,150,150,33.3,1995,1995,1995,1995,6501,6501,1950,1950,2,2
 ```
 
 - `Timestamp` is ISO 8601 in local time with UTC offset, taken when the prompt finished.
@@ -96,11 +96,11 @@ Everything is in `llm-power-stat.py`, in this order:
 3. **`LLMPowerStat`**: the main class. It is a **context manager** (`with LLMPowerStat(...) as s:`).
    - `__init__`: lists GPUs, saves each GPU's current limit in `original_power_limits`, reads the API key, creates the event loop (`asyncio.Runner`) and the `httpx.AsyncClient`.
    - `__exit__`: calls `restore_power()`, then closes the HTTP client and the event loop.
-   - `run_smi()`, `query_gpu()`, `list_gpus()`, `get_current_power()`: wrappers around `nvidia-smi`.
+   - `run_smi()`, `query_gpu()`, `list_gpus()`, `get_current_state()`: wrappers around `nvidia-smi`. `get_current_state()` returns one `GPUSample` per GPU (power, four clocks, P-state).
    - `set_power()`: sets limits; stops at the first error. Does nothing in dry run.
    - `restore_power()`: sets the saved limits back; continues past failing GPUs, then raises. Does nothing in dry run.
    - `run_prompt()`: **synchronous** entry point. Runs `_run_prompt_async()` on the object's event loop.
-   - `_run_prompt_async()`: starts the HTTP POST as an asyncio task, samples power every `POWER_SAMPLING_INTERVAL_SEC` until the task finishes, returns `(tps, [average watts per GPU])`.
+   - `_run_prompt_async()`: starts the HTTP POST as an asyncio task, samples power every `POWER_SAMPLING_INTERVAL_SEC` until the task finishes, returns `(tps, [GPUSummary per GPU])`. `summarize()` averages the samples; P-state is the most common value, not an average.
    - `parse_tps()`: reads `timings.predicted_per_second` from the llama.cpp response.
    - `warmup()`, `gen_power_steps()`, `run_analysis()`: the measurement sweep.
 4. **`main()`**: parses and validates arguments, installs signal handlers, creates `LLMPowerStat` in a `with` block, calls `run()`.
@@ -142,7 +142,7 @@ The script changes real hardware settings. A bug can leave GPUs power-limited af
 - Keep the program in the single file `llm-power-stat.py`.
 - Only llama.cpp is supported. TPS comes from llama.cpp's `timings.predicted_per_second`. Do not add a fallback for other servers.
 - The API key must never appear in error messages. That is why `httpx.LocalProtocolError` is caught and replaced, and why the key is checked for bad characters in `__init__`.
-- `nvidia-smi` is called without `--format`. Output is parsed as: line 0 = header, line 1 = values, comma-separated, with a ` W` suffix to strip. Keep this format if you add queries.
+- `nvidia-smi` is called without `--format`. Output is parsed as: line 0 = header, line 1 = values, comma-separated, with units to strip (` W`, ` MHz`; P-state is `P<n>`). Keep this format if you add queries. Sampling reads `SAMPLE_COLUMNS` in one call per GPU.
 
 ## Testing without GPUs
 

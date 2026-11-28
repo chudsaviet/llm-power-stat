@@ -33,11 +33,14 @@ class TestListGpus:
             assert ps.original_power_limits == [280.0, 200.0]
 
 
-class TestGetCurrentPower:
-    def test_returns_draw_per_gpu_in_list_order(self, module, server, make_smi):
+class TestGetCurrentState:
+    def test_returns_reading_per_gpu_in_list_order(self, module, server, make_smi):
         make_smi()
         with helpers.make_power_stat(module, server=server) as ps:
-            assert ps.get_current_power() == [100.0, 200.0]
+            assert ps.get_current_state() == [
+                module.GPUSample(100.0, 1500.0, 1500.0, 7000.0, 1300.0, 2),
+                module.GPUSample(200.0, 1200.0, 1200.0, 6000.0, 1100.0, 8),
+            ]
 
 
 class TestSetPower:

@@ -27,6 +27,11 @@ class TestCsvHeader:
             "GPU0 power limit W",
             "GPU0 avg power W",
             "TPS",
+            "GPU0 avg clock.current.graphics MHz",
+            "GPU0 avg clock.current.sm MHz",
+            "GPU0 avg clock.current.memory MHz",
+            "GPU0 avg clock.current.video MHz",
+            "GPU0 P-state",
         ]
         assert module.csv_header(2) == [
             "Timestamp",
@@ -35,17 +40,20 @@ class TestCsvHeader:
             "GPU0 avg power W",
             "GPU1 avg power W",
             "TPS",
+            "GPU0 avg clock.current.graphics MHz",
+            "GPU1 avg clock.current.graphics MHz",
+            "GPU0 avg clock.current.sm MHz",
+            "GPU1 avg clock.current.sm MHz",
+            "GPU0 avg clock.current.memory MHz",
+            "GPU1 avg clock.current.memory MHz",
+            "GPU0 avg clock.current.video MHz",
+            "GPU1 avg clock.current.video MHz",
+            "GPU0 P-state",
+            "GPU1 P-state",
         ]
-        assert module.csv_header(3) == [
-            "Timestamp",
-            "GPU0 power limit W",
-            "GPU1 power limit W",
-            "GPU2 power limit W",
-            "GPU0 avg power W",
-            "GPU1 avg power W",
-            "GPU2 avg power W",
-            "TPS",
-        ]
+        # 1 timestamp + 3 limits + 3 avg power + TPS + 4 clocks x 3 GPUs + 3 P-states.
+        assert len(module.csv_header(3)) == 1 + 3 + 3 + 1 + 4 * 3 + 3
+        assert len(set(module.csv_header(3))) == len(module.csv_header(3))
 
 
 class TestParseTps:
@@ -134,3 +142,45 @@ class TestGenPowerSteps:
         gpus = [self.gpu(module, 300, 200)]
         self.steps(module, gpus, 100)
         assert len(gpus) == 1
+
+
+class TestSummarize:
+    @staticmethod
+    def reading(module, power: float, clock: float, pstate: int):
+        return module.GPUSample(power, clock, clock, clock, clock, pstate)
+
+    def test_averages_numbers_and_truncates_to_int(self, module):
+        samples = [
+            [self.reading(module, 100.0, 1000.0, 0)],
+            [self.reading(module, 101.5, 1001.0, 0)],
+        ]
+        (summary,) = module.LLMPowerStat.summarize(samples)
+        assert summary.power_W == 100
+        assert summary.clock_graphics_MHz == 1000
+        assert summary.clock_video_MHz == 1000
+
+    def test_pstate_is_most_common_not_averaged(self, module):
+        # Averaging P0, P8, P8 would give 5; the most common P-state is P8.
+        samples = [
+            [self.reading(module, 1.0, 1.0, 0)],
+            [self.reading(module, 1.0, 1.0, 8)],
+            [self.reading(module, 1.0, 1.0, 8)],
+        ]
+        (summary,) = module.LLMPowerStat.summarize(samples)
+        assert summary.pstate == 8
+
+    def test_pstate_tie_goes_to_lower_number(self, module):
+        samples = [
+            [self.reading(module, 1.0, 1.0, 8)],
+            [self.reading(module, 1.0, 1.0, 2)],
+        ]
+        (summary,) = module.LLMPowerStat.summarize(samples)
+        assert summary.pstate == 2
+
+    def test_one_summary_per_gpu_in_order(self, module):
+        samples = [
+            [self.reading(module, 10.0, 1.0, 1), self.reading(module, 20.0, 1.0, 5)],
+        ]
+        summaries = module.LLMPowerStat.summarize(samples)
+        assert [s.power_W for s in summaries] == [10, 20]
+        assert [s.pstate for s in summaries] == [1, 5]

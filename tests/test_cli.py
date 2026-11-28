@@ -61,6 +61,26 @@ class TestArgValidation:
         assert message in result.stderr
 
 
+HEADER_2_GPUS: list[str] = [
+    "Timestamp",
+    "GPU0 power limit W",
+    "GPU1 power limit W",
+    "GPU0 avg power W",
+    "GPU1 avg power W",
+    "TPS",
+    "GPU0 avg clock.current.graphics MHz",
+    "GPU1 avg clock.current.graphics MHz",
+    "GPU0 avg clock.current.sm MHz",
+    "GPU1 avg clock.current.sm MHz",
+    "GPU0 avg clock.current.memory MHz",
+    "GPU1 avg clock.current.memory MHz",
+    "GPU0 avg clock.current.video MHz",
+    "GPU1 avg clock.current.video MHz",
+    "GPU0 P-state",
+    "GPU1 P-state",
+]
+
+
 class TestDryRun:
     def test_rows_to_stdout_header_to_stderr_no_side_effects(self, server, make_smi, tmp_path):
         smi = make_smi()
@@ -77,14 +97,13 @@ class TestDryRun:
         for row, limits in zip(rows, EXPECTED_LIMITS):
             parts = row.split(",")
             datetime.fromisoformat(parts[0])
-            assert len(parts) == 6
+            assert len(parts) == len(HEADER_2_GPUS)
             assert parts[1:3] == [str(x) for x in limits]
+            # Dry run: every measured value is zero.
             assert parts[3:5] == ["0", "0"]
             assert parts[5] == "0.0"
-        assert (
-            "Timestamp,GPU0 power limit W,GPU1 power limit W,"
-            "GPU0 avg power W,GPU1 avg power W,TPS"
-        ) in result.stderr
+            assert set(parts[6:]) == {"0"}
+        assert ",".join(HEADER_2_GPUS) in result.stderr
         # Dry run changes no power limits and sends no prompts.
         assert smi.sets == []
         assert server.requests == []
@@ -119,20 +138,19 @@ class TestRealRun:
         )
         assert result.returncode == 0, result.stderr
         rows = list(csv.reader(out.read_text(encoding="utf-8").splitlines()))
-        assert rows[0] == [
-            "Timestamp",
-            "GPU0 power limit W",
-            "GPU1 power limit W",
-            "GPU0 avg power W",
-            "GPU1 avg power W",
-            "TPS",
-        ]
+        assert rows[0] == HEADER_2_GPUS
         assert len(rows) == 1 + len(EXPECTED_LIMITS)
         for row, limits in zip(rows[1:], EXPECTED_LIMITS):
             datetime.fromisoformat(row[0])
             assert row[1:3] == [str(x) for x in limits]
             assert row[3:5] == ["100", "200"]
             assert row[5] == "33.3"
+            # Clocks are averaged, P-states are the most common value (GPU0 P2, GPU1 P8).
+            assert row[6:8] == ["1500", "1200"]
+            assert row[8:10] == ["1500", "1200"]
+            assert row[10:12] == ["7000", "6000"]
+            assert row[12:14] == ["1300", "1100"]
+            assert row[14:16] == ["2", "8"]
         # The run ended with the pre-run (original) limits, not the defaults.
         assert smi.limits() == ORIGINAL_LIMITS
         assert smi.sets[-2:] == [(UUID_0, 280.0), (UUID_1, 200.0)]
