@@ -21,6 +21,8 @@ CSV, comma-separated, one row per measurement. Column order for N GPUs:
 Timestamp, GPU0 power limit W ... GPU(N-1) power limit W, GPU0 avg power W ... GPU(N-1) avg power W, TPS, GPU0 avg clock.current.graphics MHz ... GPU(N-1) avg clock.current.graphics MHz, GPU0 avg clock.current.sm MHz ... GPU(N-1) avg clock.current.sm MHz, GPU0 avg clock.current.memory MHz ... GPU(N-1) avg clock.current.memory MHz, GPU0 avg clock.current.video MHz ... GPU(N-1) avg clock.current.video MHz, GPU0 P-state ... GPU(N-1) P-state
 ```
 
+With `--shelly_address`, a `System avg power W` column is added right after the GPU power columns (before `TPS`): the average wall power of the whole machine during the prompt, read from the Shelly outlet the machine is plugged into. It includes the CPU, RAM, fans and PSU losses, which `nvidia-smi` does not see.
+
 Clocks are the average `clocks.current.{graphics,sm,memory,video}` in MHz over the prompt. The P-state column is the most common P-state seen during the prompt (`P8` is written as `8`); P-states are not averaged.
 
 Example with 2 GPUs:
@@ -74,6 +76,7 @@ sudo .venv/bin/python llm-power-stat.py --api_endpoint localhost:8080 --output_f
 | `--tokens_limit` | `3600` | `max_tokens` for each prompt. Must be > 0. |
 | `--warmup_minutes` | `10` | Minutes of prompts at default power before measuring. Must be >= 0. |
 | `--sweeps` | `1` | Number of times the full power sweep is repeated. Must be > 0. |
+| `--shelly_address` | none | Address of a Shelly Gen2+ smart outlet (Gen2, Gen3, Gen4) that the whole system is plugged into, e.g. `192.168.1.50`. Adds a `System avg power W` column. |
 | `--dry_run` | off | Do not change power limits and do not send prompts. Rows contain zeros. |
 
 ## Notes
@@ -81,6 +84,8 @@ sudo .venv/bin/python llm-power-stat.py --api_endpoint localhost:8080 --output_f
 - The script restores the original power limits on every normal or interrupted exit. The only cases where restore is impossible are `kill -9`, a Python crash and power loss.
 - Warmup runs at the GPUs' default power limits before the sweep starts.
 - The API key file is read once at startup and is never printed, including in error messages.
+- The Shelly is read from its local HTTP API (`/rpc/Switch.GetStatus?id=0`, field `apower`), about once per second together with `nvidia-smi`. It is read once at startup, also in dry run, so a wrong address fails right away. During a prompt, a failed reading is logged and skipped; the prompt fails only if no reading succeeds. Readings taken in the first 2 s of a prompt are not used, because the Shelly's ~1 s average may still include the idle time before the prompt. Shelly authentication is not supported: turn it off on the device. The API key is never sent to the Shelly.
+- Do not append a run with `--shelly_address` to a CSV file written without it, or the other way around: the columns would not match.
 
 ## Testing
 

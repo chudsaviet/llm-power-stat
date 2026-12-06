@@ -13,6 +13,8 @@ For every combination of GPU power limits, it:
 3. While the prompt runs, reads the real power draw, clocks (`clocks.current.*`) and P-state of every GPU about once per second.
 4. Writes one CSV row: timestamp, power limits, average power draw, TPS, average clocks, and the most common P-state of every GPU.
 
+With `--shelly_address`, it also reads whole-system wall power from a Shelly Gen2+ smart outlet at every sampling tick, and adds its average as a `System avg power W` column.
+
 At the end, or on any error, it puts every GPU's power limit back to what it was before the script started.
 
 ## Files
@@ -22,7 +24,7 @@ At the end, or on any error, it puts every GPU's power limit back to what it was
 | `llm-power-stat.py` | The whole program. There are no other source files. |
 | `requirements.txt` | Dependencies: `httpx` at runtime, `pytest` for the test suite. |
 | `LICENSE` | License. |
-| `tests/` | The test suite (pytest): `fake_nvidia_smi.py` (a fake `nvidia-smi`), `helpers.py` (module loader, fake llama.cpp server, state-file handle) and the `test_*.py` files. |
+| `tests/` | The test suite (pytest): `fake_nvidia_smi.py` (a fake `nvidia-smi`), `helpers.py` (module loader, fake llama.cpp server, fake Shelly outlet, state-file handle) and the `test_*.py` files. |
 
 The test suite needs no GPUs, no llama.cpp server and no root:
 
@@ -63,6 +65,7 @@ Command-line options:
 | `--tokens_limit` | `3600` | `max_tokens` for each prompt. Must be > 0. |
 | `--warmup_minutes` | `10` | Minutes of prompts at default power before measuring. Must be >= 0. |
 | `--sweeps` | `1` | Number of times the full power sweep is repeated. Must be > 0. |
+| `--shelly_address` | none | Address of a Shelly Gen2+ smart outlet (Gen2, Gen3, Gen4) that the whole system is plugged into, e.g. `192.168.1.50`. Adds a `System avg power W` column. |
 | `--dry_run` | off | Do not change power limits and do not send prompts. Rows contain zeros. |
 
 ## Output format
@@ -81,6 +84,7 @@ Timestamp,GPU0 power limit W,GPU1 power limit W,GPU0 avg power W,GPU1 avg power 
 2026-11-17T14:48:23-08:00,300,300,150,150,33.3,1995,1995,1995,1995,6501,6501,1950,1950,2,2
 ```
 
+- With `--shelly_address`, a `System avg power W` column comes right after the GPU avg power columns, before `TPS`. Without it, the column is absent (not empty). In dry run it contains 0.
 - `Timestamp` is ISO 8601 in local time with UTC offset, taken when the prompt finished.
 - If you change the row layout in `run_analysis()`, change `csv_header()` the same way. They must always match.
 
@@ -95,12 +99,17 @@ Everything is in `llm-power-stat.py`, in this order:
 2. **`GPU`**: a `NamedTuple` with `model_name`, `uuid`, `power_default_limit`, `power_min_limit` (whole watts).
 3. **`LLMPowerStat`**: the main class. It is a **context manager** (`with LLMPowerStat(...) as s:`).
    - `__init__`: lists GPUs, saves each GPU's current limit in `original_power_limits`, reads the API key, creates the event loop (`asyncio.Runner`) and the `httpx.AsyncClient`.
-   - `__exit__`: calls `restore_power()`, then closes the HTTP client and the event loop.
+   - With `--shelly_address`, `__init__` also creates `shelly_client` (a second `httpx.AsyncClient`, without the API key header) and reads the Shelly once, so a bad address fails before warmup. Otherwise `shelly_client` is `None`.
+   - `__exit__`: calls `restore_power()`, then `_close_clients()` closes the HTTP clients and the event loop.
    - `run_smi()`, `query_gpu()`, `list_gpus()`, `get_current_state()`: wrappers around `nvidia-smi`. `get_current_state()` returns one `GPUSample` per GPU (power, four clocks, P-state).
    - `set_power()`: sets limits; stops at the first error. Does nothing in dry run.
    - `restore_power()`: sets the saved limits back; continues past failing GPUs, then raises. Does nothing in dry run.
    - `run_prompt()`: **synchronous** entry point. Runs `_run_prompt_async()` on the object's event loop.
-   - `_run_prompt_async()`: starts the HTTP POST as an asyncio task, samples power every `POWER_SAMPLING_INTERVAL_SEC` until the task finishes, returns `(tps, [GPUSummary per GPU])`. `summarize()` averages the samples; P-state is the most common value, not an average.
+   - `_read_system_power_async()`: GETs `SHELLY_STATUS_PATH` (`/rpc/Switch.GetStatus?id=0`) and returns `apower` in watts.
+   - `_take_sample()`: one sampling tick. Reads `nvidia-smi` (in a thread) and the Shelly (if set) at the same time.
+   - `_try_read_system_power()`: used during prompts. Logs and skips a failed read (Wi-Fi), returns `(time.monotonic(), watts)` or `None`. Only the startup check in `__init__` fails hard.
+   - `_system_power_during()`: averages the readings taken `SHELLY_LOOKBACK_SEC` (2 s) or more after the prompt started; earlier ones may include pre-prompt idle time. Prompts that are too short fall back to all readings, or one read after the prompt. Raises if no reading succeeded.
+   - `_run_prompt_async()`: starts the HTTP POST as an asyncio task, samples every `POWER_SAMPLING_INTERVAL_SEC` until the task finishes, returns `(tps, [GPUSummary per GPU], system power W or None)`. `summarize()` averages the samples; P-state is the most common value, not an average.
    - `parse_tps()`: reads `timings.predicted_per_second` from the llama.cpp response.
    - `warmup()`, `gen_power_steps()`, `run_analysis()`: the measurement sweep.
 4. **`main()`**: parses and validates arguments, installs signal handlers, creates `LLMPowerStat` in a `with` block, calls `run()`.
@@ -149,6 +158,7 @@ The script changes real hardware settings. A bug can leave GPUs power-limited af
 The test suite in `tests/` runs the whole program against fakes, so it needs no GPUs, no llama.cpp server and no root:
 
 - `tests/fake_nvidia_smi.py` is a fake `nvidia-smi` (pass it with `--nvidia-smi-executable`). It reads/writes a JSON state file whose path comes from the `FAKE_SMI_STATE` environment variable, prints output in the same format the program parses, and records every `-pl` and every `power.draw` in a log the tests assert on. Set it up with the `make_smi` fixture in `tests/conftest.py`.
+- `tests/helpers.py` also provides `FakeShelly` (fixture `shelly`), a local HTTP server that answers `GET /rpc/Switch.GetStatus?id=0` with a configurable `apower` (and `apower_step` to make readings rise) and records every request and reading.
 - `tests/helpers.py` provides `FakeLLMCppServer`, a local threaded HTTP server that answers `POST /v1/chat/completions` with `{"timings": {"predicted_per_second": 33.3}}` (configurable status, delay and body) and records every request.
 - Run it with `.venv/bin/python -m pytest tests/ -v`.
 

@@ -16,6 +16,9 @@ EXPECTED_LIMITS = [[300, 250], [200, 250], [300, 150], [200, 150]]
 @pytest.fixture(autouse=True)
 def fast_sampling(module, monkeypatch):
     monkeypatch.setattr(module, "POWER_SAMPLING_INTERVAL_SEC", 0.05)
+    # Scaled down with the sampling interval, so short fake prompts still have
+    # readings both before and after the lookback.
+    monkeypatch.setattr(module, "SHELLY_LOOKBACK_SEC", 0.1)
 
 
 def read_rows(path) -> list[list[str]]:
@@ -113,6 +116,41 @@ class TestRun:
             assert row[3:5] == ["0", "0"]
             assert row[5] == "0.0"
         # No power limits were changed and no prompts were sent.
+        assert smi.sets == []
+        assert server.requests == []
+
+    def test_shelly_adds_system_power_column(self, module, server, make_smi, shelly, tmp_path):
+        make_smi()
+        out = tmp_path / "results.csv"
+        with helpers.make_power_stat(
+            module, server=server, power_step_W=100, shelly=shelly
+        ) as ps:
+            module.run(ps, str(out))
+        rows = read_rows(out)
+        assert rows[0] == module.csv_header(2, system_power=True)
+        assert len(rows) == 1 + len(EXPECTED_LIMITS)
+        for row, limits in zip(rows[1:], EXPECTED_LIMITS):
+            assert len(row) == len(rows[0])
+            assert row[1:3] == [str(x) for x in limits]
+            assert row[3:5] == ["100", "200"]
+            assert row[5] == "400"
+            assert row[6] == "33.3"
+
+    def test_dry_run_with_shelly_writes_zero_system_power(
+        self, module, server, make_smi, shelly, tmp_path
+    ):
+        smi = make_smi()
+        out = tmp_path / "results.csv"
+        with helpers.make_power_stat(
+            module, server=server, power_step_W=100, dry_run=True, shelly=shelly
+        ) as ps:
+            module.run(ps, str(out))
+        rows = read_rows(out)
+        assert rows[0] == module.csv_header(2, system_power=True)
+        for row in rows[1:]:
+            assert row[5] == "0"
+        # Only the startup check reads the Shelly; nothing else is touched.
+        assert len(shelly.requests) == 1
         assert smi.sets == []
         assert server.requests == []
 

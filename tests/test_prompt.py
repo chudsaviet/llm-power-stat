@@ -1,5 +1,7 @@
 """Tests for run_prompt() against the fake nvidia-smi and the fake llama.cpp server."""
 
+import time
+
 import pytest
 
 import helpers
@@ -10,6 +12,9 @@ def fast_sampling(module, monkeypatch):
     # The real 1s sampling interval would make the suite slow; the value is a
     # module global read at call time, so patching it is safe.
     monkeypatch.setattr(module, "POWER_SAMPLING_INTERVAL_SEC", 0.05)
+    # Scaled down with the sampling interval, so short fake prompts still have
+    # readings both before and after the lookback.
+    monkeypatch.setattr(module, "SHELLY_LOOKBACK_SEC", 0.1)
 
 
 class TestRunPrompt:
@@ -18,8 +23,9 @@ class TestRunPrompt:
         with helpers.make_power_stat(
             module, server=server, prompt="Count to ten.", tokens_limit=42
         ) as ps:
-            tps, summaries = ps.run_prompt()
+            tps, summaries, system_power = ps.run_prompt()
         assert tps == 33.3
+        assert system_power is None  # no Shelly configured
         assert [s.power_W for s in summaries] == [100, 200]
         assert [s.clock_graphics_MHz for s in summaries] == [1500, 1200]
         assert [s.clock_sm_MHz for s in summaries] == [1500, 1200]
@@ -68,7 +74,7 @@ class TestRunPrompt:
         smi = make_smi(gpus)
         server.delay = 0.25
         with helpers.make_power_stat(module, server=server) as ps:
-            tps, summaries = ps.run_prompt()
+            tps, summaries, system_power = ps.run_prompt()
         assert tps == 33.3
         # Averages are per GPU, in list order.
         for i, gpu in enumerate(gpus):
@@ -89,6 +95,110 @@ class TestRunPrompt:
         with helpers.make_power_stat(module, server=server) as ps:
             with pytest.raises(RuntimeError, match="llama.cpp"):
                 ps.run_prompt()
+
+
+class TestShelly:
+    def test_system_power_averages_readings_after_lookback(
+        self, module, server, make_smi, shelly
+    ):
+        # Rising readings: an exact match with the mean proves averaging.
+        shelly.apower_step = 10.0
+        make_smi()
+        server.delay = 0.5
+        with helpers.make_power_stat(module, server=server, shelly=shelly) as ps:
+            first = len(shelly.readings)  # skip the startup check
+            begin = time.monotonic()
+            tps, summaries, system_power = ps.run_prompt()
+        assert tps == 33.3
+        times = shelly.times[first:]
+        readings = shelly.readings[first:]
+        # Readings within SHELLY_LOOKBACK_SEC of the start may describe the time before the prompt.
+        kept = [p for t, p in zip(times, readings) if t >= begin + module.SHELLY_LOOKBACK_SEC]
+        assert 2 <= len(kept) < len(readings)
+        assert system_power == int(sum(kept) / len(kept))
+
+    def test_short_prompt_uses_early_readings(self, module, server, make_smi, shelly, monkeypatch):
+        # Prompt shorter than the lookback: every reading is early, so all of them are used.
+        monkeypatch.setattr(module, "SHELLY_LOOKBACK_SEC", 10.0)
+        shelly.apower_step = 10.0
+        make_smi()
+        server.delay = 0.3
+        with helpers.make_power_stat(module, server=server, shelly=shelly) as ps:
+            first = len(shelly.readings)
+            _, _, system_power = ps.run_prompt()
+        readings = shelly.readings[first:]
+        assert len(readings) >= 2
+        assert system_power == int(sum(readings) / len(readings))
+
+    def test_fast_request_reads_once_after_it(self, module, server, make_smi, shelly):
+        # A reply faster than one sampling interval has no reading during the prompt.
+        make_smi()
+        with helpers.make_power_stat(module, server=server, shelly=shelly) as ps:
+            first = len(shelly.readings)
+            _, _, system_power = ps.run_prompt()
+        assert len(shelly.readings) == first + 1
+        assert system_power == 400
+
+    def test_failed_reading_is_skipped(self, module, server, make_smi, shelly, capsys):
+        shelly.apower_step = 10.0
+        # Request 0 is the startup check; fail the first two readings of the prompt.
+        shelly.fail_requests = {1, 2}
+        make_smi()
+        server.delay = 0.5
+        with helpers.make_power_stat(module, server=server, shelly=shelly) as ps:
+            tps, _, system_power = ps.run_prompt()
+        assert tps == 33.3
+        assert system_power is not None
+        assert "Skipped a Shelly reading" in capsys.readouterr().err
+
+    def test_no_successful_reading_raises(self, module, server, make_smi, shelly):
+        make_smi()
+        server.delay = 0.3
+        with helpers.make_power_stat(module, server=server, shelly=shelly) as ps:
+            shelly.status = 401
+            with pytest.raises(RuntimeError, match="No Shelly reading"):
+                ps.run_prompt()
+
+    def test_reads_switch_status_without_api_key(
+        self, module, server, make_smi, shelly, tmp_path
+    ):
+        key_file = tmp_path / "key.txt"
+        key_file.write_text("sk-test-123\n", encoding="utf-8")
+        make_smi()
+        with helpers.make_power_stat(
+            module, server=server, shelly=shelly, api_key_file=str(key_file)
+        ) as ps:
+            ps.run_prompt()
+        assert shelly.requests
+        for request in shelly.requests:
+            assert request["path"] == "/rpc/Switch.GetStatus?id=0"
+            assert "authorization" not in request["headers"]
+
+    def test_checked_at_startup(self, module, server, make_smi, shelly):
+        make_smi()
+        with helpers.make_power_stat(module, server=server, shelly=shelly):
+            assert len(shelly.requests) == 1
+        assert server.requests == []
+
+    def test_unreachable_fails_at_startup(self, module, server, make_smi):
+        make_smi()
+        dead = helpers.FakeShelly()
+        dead.stop()
+        with pytest.raises(RuntimeError, match="Cannot read the Shelly"):
+            helpers.make_power_stat(module, server=server, shelly=dead)
+
+    def test_failed_startup_check_is_not_skipped(self, module, server, make_smi, shelly):
+        # Only readings during a prompt are tolerated; a bad Shelly fails before any work.
+        make_smi()
+        shelly.status = 500
+        with pytest.raises(RuntimeError, match="500"):
+            helpers.make_power_stat(module, server=server, shelly=shelly)
+
+    def test_missing_apower_fails_at_startup(self, module, server, make_smi, shelly):
+        make_smi()
+        shelly.body = {"id": 0, "output": True}
+        with pytest.raises(RuntimeError, match="apower"):
+            helpers.make_power_stat(module, server=server, shelly=shelly)
 
 
 class TestApiKey:

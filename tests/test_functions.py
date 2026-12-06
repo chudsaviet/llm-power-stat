@@ -55,6 +55,19 @@ class TestCsvHeader:
         assert len(module.csv_header(3)) == 1 + 3 + 3 + 1 + 4 * 3 + 3
         assert len(set(module.csv_header(3))) == len(module.csv_header(3))
 
+    def test_csv_header_with_system_power(self, module):
+        header = module.csv_header(2, system_power=True)
+        assert header[:6] == [
+            "Timestamp",
+            "GPU0 power limit W",
+            "GPU1 power limit W",
+            "GPU0 avg power W",
+            "GPU1 avg power W",
+            "System avg power W",
+        ]
+        assert header[6] == "TPS"
+        assert header == module.csv_header(2)[:5] + ["System avg power W"] + module.csv_header(2)[5:]
+
 
 class TestParseTps:
     def test_valid(self, module):

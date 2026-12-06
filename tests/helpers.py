@@ -1,7 +1,7 @@
 """Shared helpers for the llm-power-stat test suite.
 
 Provides the module loader for llm-power-stat.py, a threaded fake
-llama.cpp server, and the state-file handle for the fake nvidia-smi
+llama.cpp server, a threaded fake Shelly outlet, and the state-file handle for the fake nvidia-smi
 (tests/fake_nvidia_smi.py).
 """
 
@@ -203,6 +203,85 @@ class FakeLLMCppServer:
         self._thread.join(timeout=5)
 
 
+class FakeShelly:
+    """Threaded stand-in for a Shelly Gen2+ outlet's GET /rpc/Switch.GetStatus?id=0.
+
+    Knobs (read per request):
+      apower       watts reported by the first request
+      apower_step  added to apower after every request, so tests can check averaging
+      status         HTTP status code
+      body           if set, sent instead of the normal status JSON
+      fail_requests  0-based request numbers (counting every request, including the
+                     startup check) that get a 500 and report no reading
+    Every request is appended to .requests as {"path": str, "headers": {...}},
+    every reported apower to .readings and its time.monotonic() to .times.
+    """
+
+    def __init__(self, apower: float = 400.0, apower_step: float = 0.0) -> None:
+        self.apower: float = apower
+        self.apower_step: float = apower_step
+        self.status: int = 200
+        self.body: Any = None
+        self.requests: list[dict] = []
+        self.readings: list[float] = []
+        self.times: list[float] = []
+        self.fail_requests: set[int] = set()
+        self._lock = threading.Lock()
+        shelly = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                with shelly._lock:
+                    failed = len(shelly.requests) in shelly.fail_requests
+                    shelly.requests.append(
+                        {
+                            "path": self.path,
+                            "headers": {k.lower(): v for k, v in self.headers.items()},
+                        }
+                    )
+                    status = 500 if failed else shelly.status
+                    if failed:
+                        body = {"code": -105, "message": "fake failure"}
+                    elif shelly.body is not None:
+                        body = shelly.body
+                    else:
+                        body = {
+                            "id": 0,
+                            "output": True,
+                            "apower": shelly.apower,
+                            "voltage": 230.1,
+                            "current": round(shelly.apower / 230.1, 3),
+                            "aenergy": {"total": 1234.567},
+                        }
+                        if status == 200:
+                            shelly.readings.append(shelly.apower)
+                            shelly.times.append(time.monotonic())
+                        shelly.apower += shelly.apower_step
+                response = json.dumps(body).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(response)))
+                self.end_headers()
+                self.wfile.write(response)
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        self._server = _SilentThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port: int = self._server.server_address[1]
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+
+    @property
+    def address(self) -> str:
+        return f"127.0.0.1:{self.port}"
+
+    def stop(self) -> None:
+        self._server.shutdown()
+        self._server.server_close()
+        self._thread.join(timeout=5)
+
+
 def make_power_stat(
     module,
     *,
@@ -214,6 +293,7 @@ def make_power_stat(
     tokens_limit: int = 42,
     warmup_minutes: int = 0,
     sweeps: int = 1,
+    shelly: FakeShelly | None = None,
 ):
     """Build an LLMPowerStat wired to the fakes.
 
@@ -231,4 +311,5 @@ def make_power_stat(
         warmup_minutes=warmup_minutes,
         sweeps=sweeps,
         dry_run=dry_run,
+        shelly_address=shelly.address if shelly is not None else None,
     )

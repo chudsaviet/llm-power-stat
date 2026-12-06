@@ -26,6 +26,13 @@ def server():
 
 
 @pytest.fixture()
+def shelly():
+    fake = helpers.FakeShelly()
+    yield fake
+    fake.stop()
+
+
+@pytest.fixture()
 def make_smi(tmp_path, monkeypatch):
     """Create a fake nvidia-smi state file and point FAKE_SMI_STATE at it."""
 

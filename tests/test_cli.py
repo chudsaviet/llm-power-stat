@@ -126,6 +126,43 @@ class TestSweepsOption:
         assert server.requests == []
 
 
+class TestShellyOption:
+    def test_shelly_address_adds_system_power_column(self, server, make_smi):
+        make_smi()
+        shelly = helpers.FakeShelly()
+        try:
+            result = subprocess.run(
+                base_command(server) + ["--dry_run", "--shelly_address", shelly.address],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+        finally:
+            shelly.stop()
+        assert result.returncode == 0, result.stderr
+        header = HEADER_2_GPUS[:5] + ["System avg power W"] + HEADER_2_GPUS[5:]
+        assert ",".join(header) in result.stderr
+        rows = [line for line in result.stdout.splitlines() if line]
+        assert len(rows) == len(EXPECTED_LIMITS)
+        for row in rows:
+            assert len(row.split(",")) == len(header)
+
+    def test_unreachable_shelly_fails_without_changing_limits(self, server, make_smi):
+        smi = make_smi()
+        dead = helpers.FakeShelly()
+        dead.stop()
+        result = subprocess.run(
+            base_command(server) + ["--shelly_address", dead.address],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert result.returncode != 0
+        assert "Cannot read the Shelly" in result.stderr
+        assert smi.sets == []
+        assert server.requests == []
+
+
 class TestRealRun:
     def test_writes_csv_and_restores_original_limits(self, server, make_smi, tmp_path):
         smi = make_smi()

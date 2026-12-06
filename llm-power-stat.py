@@ -28,6 +28,16 @@ SAMPLE_COLUMNS: list[str] = [
     "clocks.current.video",
     "pstate",
 ]
+# Shelly Gen2+ RPC (Gen2, Gen3, Gen4 plugs and switches): status of the first relay.
+# "apower" is the active power in watts, measured at the wall for everything behind the outlet.
+SHELLY_STATUS_PATH: str = "/rpc/Switch.GetStatus?id=0"
+# apower is a ~1 s average, refreshed about once a second, so a reading taken at time t
+# can describe any time back to t - 2 s (measured on a Plug US Gen4 with CPU load steps).
+# Readings taken less than this long after a prompt started may include the idle time before it.
+SHELLY_LOOKBACK_SEC: float = 2.0
+# The Shelly normally answers in < 0.1 s. A short timeout keeps a lost packet from
+# stalling the sampling tick, which also waits for the GPU readings.
+SHELLY_TIMEOUT_SEC: float = 2.0
 
 
 # Diagnostics go to STDERR so STDOUT carries only CSV data.
@@ -121,6 +131,7 @@ class LLMPowerStat:
         warmup_minutes: int,
         sweeps: int,
         dry_run: bool,
+        shelly_address: str | None = None,
     ) -> None:
         self.api_endpoint: str = api_endpoint
         self.api_key_file: str | None = api_key_file
@@ -131,6 +142,7 @@ class LLMPowerStat:
         self.warmup_minutes: int = warmup_minutes
         self.sweeps: int = sweeps
         self.dry_run = dry_run
+        self.shelly_address: str | None = shelly_address
         # One seed for the whole run, so every measured prompt generates the same text.
         self.seed: int = random.randrange(2**31)
         log(f"Using seed {self.seed} for all measured prompts.")
@@ -165,6 +177,21 @@ class LLMPowerStat:
             headers=headers,
             timeout=httpx.Timeout(10.0, read=None),
         )
+        # A separate client, so the llama.cpp API key is never sent to the Shelly.
+        self.shelly_client: httpx.AsyncClient | None = None
+        if self.shelly_address is not None:
+            self.shelly_client = httpx.AsyncClient(
+                base_url=to_base_url(self.shelly_address),
+                timeout=httpx.Timeout(SHELLY_TIMEOUT_SEC),
+            )
+            # Read once now, so a wrong address fails before the warmup, not after it.
+            # Reading changes nothing on the device, so this happens in dry run too.
+            try:
+                power: float = self.runner.run(self._read_system_power_async())
+            except BaseException:
+                self._close_clients()
+                raise
+            log(f"Shelly at {to_base_url(self.shelly_address)} reads {power}W system power.")
 
     def __enter__(self) -> Self:
         return self
@@ -174,10 +201,15 @@ class LLMPowerStat:
         try:
             self.restore_power()
         finally:
-            try:
-                self.runner.run(self.http_client.aclose())
-            finally:
-                self.runner.close()
+            self._close_clients()
+
+    def _close_clients(self) -> None:
+        try:
+            self.runner.run(self.http_client.aclose())
+            if self.shelly_client is not None:
+                self.runner.run(self.shelly_client.aclose())
+        finally:
+            self.runner.close()
 
     # Will throw exception if anything wrong.
     # Returns the stdout. Ignores the stderr.
@@ -254,13 +286,86 @@ class LLMPowerStat:
             )
         return result
 
+    # Whole-system power in watts from the Shelly outlet.
+    async def _read_system_power_async(self) -> float:
+        assert self.shelly_client is not None
+        try:
+            response: httpx.Response = await self.shelly_client.get(SHELLY_STATUS_PATH)
+        except httpx.HTTPError as e:
+            raise RuntimeError(f"Cannot read the Shelly at {self.shelly_address}: {e!r}") from None
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Shelly at {self.shelly_address} returned {response.status_code}: {response.text[:500]}"
+            )
+        try:
+            return float(response.json()["apower"])
+        except (ValueError, KeyError, TypeError):
+            raise RuntimeError(
+                f"Shelly at {self.shelly_address} sent no apower in {SHELLY_STATUS_PATH}; "
+                "is it a Gen2+ Shelly with power metering?"
+            ) from None
+
+    # For use during a prompt: returns (time.monotonic() of the reading, watts), or None if
+    # the read failed. The Shelly is on Wi-Fi, so a lost packet is logged and skipped
+    # instead of ending a sweep that may have run for hours.
+    async def _try_read_system_power(self) -> tuple[float, float] | None:
+        try:
+            power: float = await self._read_system_power_async()
+        except RuntimeError as e:
+            log(f" [Skipped a Shelly reading: {e}]", end="", flush=True)
+            return None
+        return time.monotonic(), power
+
+    # One sampling tick: every GPU, plus a timed Shelly reading if a Shelly is set (else None).
+    # Both are read at the same time, so the tick takes as long as the slower one.
+    async def _take_sample(self) -> tuple[list[GPUSample], tuple[float, float] | None]:
+        # nvidia-smi blocks, so run it in a thread to keep the POST progressing.
+        gpu_reading = asyncio.to_thread(self.get_current_state)
+        if self.shelly_client is None:
+            return await gpu_reading, None
+        gpu_samples, system_reading = await asyncio.gather(
+            gpu_reading, self._try_read_system_power()
+        )
+        return gpu_samples, system_reading
+
+    # Average system power over a prompt that started at start (time.monotonic()), from the
+    # (time, watts) readings taken while it ran. Only readings taken SHELLY_LOOKBACK_SEC or more
+    # after the start are used: they describe time fully inside the prompt. Every reading is
+    # taken before the reply arrives, so none describes time after the prompt.
+    async def _system_power_during(
+        self, start: float, readings: list[tuple[float, float]]
+    ) -> int:
+        kept: list[float] = [
+            power for t, power in readings if t >= start + SHELLY_LOOKBACK_SEC
+        ]
+        # A prompt shorter than ~SHELLY_LOOKBACK_SEC has no such reading. Use what there is,
+        # or read once now, like the GPU fallback. Rough, but 1 Hz readings cannot do better.
+        if not kept:
+            kept = [power for _, power in readings]
+        if not kept:
+            reading: tuple[float, float] | None = await self._try_read_system_power()
+            if reading is not None:
+                kept = [reading[1]]
+        if not kept:
+            raise RuntimeError(
+                f"No Shelly reading from {self.shelly_address} succeeded during the prompt."
+            )
+        return int(sum(kept) / len(kept))
+
     # Sync entry point: runs the async version on the object's event loop.
-    def run_prompt(self, seed: int | None = None) -> tuple[float, list[GPUSummary]]:
+    # Returns TPS, one GPUSummary per GPU, and the average system power (None without a Shelly).
+    def run_prompt(
+        self, seed: int | None = None
+    ) -> tuple[float, list[GPUSummary], int | None]:
         return self.runner.run(self._run_prompt_async(seed))
 
-    async def _run_prompt_async(self, seed: int | None) -> tuple[float, list[GPUSummary]]:
+    async def _run_prompt_async(
+        self, seed: int | None
+    ) -> tuple[float, list[GPUSummary], int | None]:
         # One entry per sampling tick; each entry holds one GPUSample per GPU.
         samples: list[list[GPUSample]] = []
+        # (time.monotonic(), watts) per successful Shelly reading; stays empty without a Shelly.
+        system_readings: list[tuple[float, float]] = []
         payload: dict = {
             "messages": [{"role": "user", "content": self.prompt}],
             "max_tokens": self.tokens_limit,
@@ -270,6 +375,7 @@ class LLMPowerStat:
         # Omitted (not null) when None, so the server picks its own seed.
         if seed is not None:
             payload["seed"] = seed
+        start: float = time.monotonic()
         try:
             async_task: asyncio.Task = asyncio.create_task(
                 self.http_client.post(
@@ -288,8 +394,10 @@ class LLMPowerStat:
                         response = async_task.result()
                         break
 
-                    # nvidia-smi blocks, so run it in a thread to keep the POST progressing.
-                    samples.append(await asyncio.to_thread(self.get_current_state))
+                    gpu_samples, system_reading = await self._take_sample()
+                    samples.append(gpu_samples)
+                    if system_reading is not None:
+                        system_readings.append(system_reading)
             finally:
                 # If sampling failed, don't leave the request running on the loop.
                 async_task.cancel()
@@ -312,7 +420,12 @@ class LLMPowerStat:
         if not samples:
             samples.append(await asyncio.to_thread(self.get_current_state))
 
-        return self.parse_tps(response.json()), self.summarize(samples)
+        system_power: int | None = (
+            await self._system_power_during(start, system_readings)
+            if self.shelly_client is not None
+            else None
+        )
+        return self.parse_tps(response.json()), self.summarize(samples), system_power
 
     # Averages the numeric values over all sampling ticks. P-state is not averaged
     # (an average of P-state numbers means nothing): the most common one wins, ties go to the lower.
@@ -416,15 +529,20 @@ class LLMPowerStat:
                     flush=True,
                 )
                 self.set_power(power_value)
-                tps, summaries = (
+                tps, summaries, system_power = (
                     self.run_prompt(self.seed)
                     if not self.dry_run
-                    else (0.0, [GPUSummary(0, 0, 0, 0, 0, 0) for _ in self.gpus])
+                    else (
+                        0.0,
+                        [GPUSummary(0, 0, 0, 0, 0, 0) for _ in self.gpus],
+                        0 if self.shelly_client is not None else None,
+                    )
                 )
 
                 log(
                     f" TPS={tps:.2f} Power averages={[s.power_W for s in summaries]}"
-                    f" P-states={[s.pstate for s in summaries]}",
+                    + (f" System power={system_power}" if system_power is not None else "")
+                    + f" P-states={[s.pstate for s in summaries]}",
                     flush=True,
                 )
                 # When the measurement finished, in local time with its UTC offset,
@@ -435,6 +553,7 @@ class LLMPowerStat:
                     [timestamp]
                     + power_value
                     + [s.power_W for s in summaries]
+                    + ([system_power] if system_power is not None else [])
                     + [tps]
                     + [s.clock_graphics_MHz for s in summaries]
                     + [s.clock_sm_MHz for s in summaries]
@@ -523,6 +642,14 @@ def main() -> None:
     )
 
     parser.add_argument(
+        "--shelly_address",
+        type=str,
+        required=False,
+        help="Address of a Shelly Gen2+ smart outlet the whole system is plugged into, e.g. 192.168.1.50. "
+        "Adds the average system power to every row. http:// is assumed if no scheme is given.",
+    )
+
+    parser.add_argument(
         "--dry_run",
         action="store_true",
         help="Dry run.",
@@ -556,18 +683,21 @@ def main() -> None:
         warmup_minutes=args.warmup_minutes,
         sweeps=args.sweeps,
         dry_run=args.dry_run,
+        shelly_address=args.shelly_address,
     ) as power_stat:
         run(power_stat, args.output_file)
 
 
 # Matches the row layout from run_analysis(): timestamp, all power limits, all average draws,
-# TPS, then the average clocks of every GPU per clock, then the P-state of every GPU.
-def csv_header(gpu_count: int) -> list[str]:
+# the system power (only with a Shelly), TPS, then the average clocks of every GPU per clock,
+# then the P-state of every GPU.
+def csv_header(gpu_count: int, system_power: bool = False) -> list[str]:
     gpus = range(gpu_count)
     return (
         ["Timestamp"]
         + [f"GPU{i} power limit W" for i in gpus]
         + [f"GPU{i} avg power W" for i in gpus]
+        + (["System avg power W"] if system_power else [])
         + ["TPS"]
         + [f"GPU{i} avg clock.current.graphics MHz" for i in gpus]
         + [f"GPU{i} avg clock.current.sm MHz" for i in gpus]
@@ -578,7 +708,9 @@ def csv_header(gpu_count: int) -> list[str]:
 
 
 def run(power_stat: LLMPowerStat, output_file: str | None) -> None:
-    header: list[str] = csv_header(len(power_stat.gpus))
+    header: list[str] = csv_header(
+        len(power_stat.gpus), system_power=power_stat.shelly_client is not None
+    )
 
     # Open the file before the warmup, so a bad path fails right away rather than after it.
     # Append mode: rows from earlier runs are kept. newline="" is what the csv module expects.
